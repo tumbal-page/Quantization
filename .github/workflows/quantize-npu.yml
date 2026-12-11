@@ -24,7 +24,7 @@ on:
       samples:
         description: "Jumlah sampel kalibrasi"
         required: false
-        default: "32"
+        default: "64"
         type: string
 
 jobs:
@@ -33,6 +33,11 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+
+      - name: Install CJK & Latin fonts for real OCR calibration
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk fonts-dejavu-core
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
