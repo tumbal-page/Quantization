@@ -36,8 +36,10 @@ jobs:
 
       - name: Install CJK & Latin fonts for real OCR calibration
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk fonts-dejavu-core
+          sudo mkdir -p /usr/share/fonts/noto-cjk
+          sudo curl -fsSL -o /usr/share/fonts/noto-cjk/NotoSansCJK-JP.otf \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/JP/NotoSansJP-Regular.otf"
+          ls -lh /usr/share/fonts/noto-cjk/NotoSansCJK-JP.otf
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
