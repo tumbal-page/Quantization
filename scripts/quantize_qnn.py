@@ -4,20 +4,21 @@ QNN Hexagon HTP v73 (Snapdragon 8s Gen 3 / Poco F6) ONNX Dissect & Static QDQ Qu
 
 Pipeline per model:
   1. Download FP32 ONNX model from HuggingFace.
-  2. Freeze all dynamic input dimensions to static shapes (required by QNN HTP).
-  3. Simplify graph (onnxsim) + ONNX shape inference.
-  4. Run ORT quant_pre_process + official QNN qnn_preprocess_model (HTP graph surgery).
-  5. Calibrate with realistic manga/comic synthetic data (or custom images in calib_data/)
+  2. Topologically sort graph nodes (fixes unsorted Cast nodes like graph_input_cast_0).
+  3. Freeze all dynamic input dimensions to static shapes (required by QNN HTP).
+  4. Simplify graph (onnxsim) + ONNX shape inference.
+  5. Run ORT quant_pre_process + official QNN qnn_preprocess_model (HTP graph surgery).
+  6. Calibrate with realistic manga/comic synthetic data (or custom images in calib_data/)
      matching the exact normalization range of each model.
-  6. Static QDQ Quantization via get_qnn_qdq_config (W8A16: QUInt16 act + QUInt8 weight, or W8A8).
-  7. Verify quantized model: static input check, NaN check, and cosine similarity vs FP32.
+  7. Static QDQ Quantization via get_qnn_qdq_config (W8A16: QUInt16 act + QUInt8 weight, or W8A8).
+  8. Verify quantized model: static input check, NaN check, and cosine similarity vs FP32.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
-import sys
+import traceback
+from collections import deque
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -61,6 +62,50 @@ MODELS: Dict[str, dict] = {
 }
 
 
+def topo_sort_graph(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Topologically sort nodes in model.graph.node (Kahn's algorithm)."""
+    nodes = list(model.graph.node)
+    if not nodes:
+        return model
+
+    producer: Dict[str, int] = {}
+    for idx, node in enumerate(nodes):
+        for out in node.output:
+            if out:
+                producer[out] = idx
+
+    in_deg = [0] * len(nodes)
+    adj: List[List[int]] = [[] for _ in range(len(nodes))]
+    for idx, node in enumerate(nodes):
+        seen_parents = set()
+        for inp in node.input:
+            if inp in producer:
+                p = producer[inp]
+                if p != idx and p not in seen_parents:
+                    seen_parents.add(p)
+                    adj[p].append(idx)
+                    in_deg[idx] += 1
+
+    q = deque(i for i, d in enumerate(in_deg) if d == 0)
+    ordered_indices: List[int] = []
+    while q:
+        u = q.popleft()
+        ordered_indices.append(u)
+        for v in adj[u]:
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                q.append(v)
+
+    if len(ordered_indices) == len(nodes):
+        sorted_nodes = [nodes[i] for i in ordered_indices]
+        del model.graph.node[:]
+        model.graph.node.extend(sorted_nodes)
+        print(f"  [topo_sort] Sorted {len(sorted_nodes)} nodes cleanly")
+    else:
+        print(f"  [topo_sort] Warning: sorted {len(ordered_indices)}/{len(nodes)} nodes, keeping original order")
+    return model
+
+
 def make_synthetic_manga_page(h: int, w: int, seed: int) -> np.ndarray:
     """Generate a high-contrast manga-like RGB image (panels, bubbles, ink strokes)."""
     rng = np.random.default_rng(seed)
@@ -68,7 +113,6 @@ def make_synthetic_manga_page(h: int, w: int, seed: int) -> np.ndarray:
     img = Image.new("RGB", (w, h), (bg_val, bg_val, bg_val))
     draw = ImageDraw.Draw(img)
 
-    # Panel frames
     for _ in range(rng.integers(2, 6)):
         x1 = int(rng.integers(0, max(1, w // 2)))
         y1 = int(rng.integers(0, max(1, h // 2)))
@@ -77,7 +121,6 @@ def make_synthetic_manga_page(h: int, w: int, seed: int) -> np.ndarray:
         shade = int(rng.integers(180, 255))
         draw.rectangle([x1, y1, x2, y2], fill=(shade, shade, shade), outline=(10, 10, 10), width=3)
 
-    # Speech bubbles + simulated dark text strokes
     for _ in range(rng.integers(3, 10)):
         bx1 = int(rng.integers(10, max(11, w - 80)))
         by1 = int(rng.integers(10, max(11, h - 80)))
@@ -126,7 +169,6 @@ def preprocess_rgb(rgb: np.ndarray, h: int, w: int, norm: str) -> np.ndarray:
     arr = rgb.astype(np.float32) / 255.0
     if norm == "neg1_1":
         arr = (arr - 0.5) / 0.5
-    # HWC -> NCHW
     return np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
 
 
@@ -144,7 +186,6 @@ class MangaCalibrationReader(CalibrationDataReader):
         _, _, h, w = static_shape
         self.samples: List[Dict[str, np.ndarray]] = []
 
-        # Load user-provided calibration images if present
         if calib_dir and calib_dir.exists():
             exts = {".png", ".jpg", ".jpeg", ".webp"}
             files = sorted(p for p in calib_dir.iterdir() if p.suffix.lower() in exts)
@@ -152,7 +193,6 @@ class MangaCalibrationReader(CalibrationDataReader):
                 rgb = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
                 self.samples.append({input_name: preprocess_rgb(rgb, h, w, norm)})
 
-        # Fill remaining slots with realistic manga/OCR synthetic samples
         idx = 0
         while len(self.samples) < num_samples:
             if kind == "detector":
@@ -175,6 +215,8 @@ class MangaCalibrationReader(CalibrationDataReader):
 
 def freeze_static_shape(src_path: Path, dst_path: Path, static_shape: List[int]) -> Tuple[str, List[int]]:
     model = onnx.load(str(src_path))
+    model = topo_sort_graph(model)
+
     inp = model.graph.input[0]
     input_name = inp.name
     dims = inp.type.tensor_type.shape.dim
@@ -184,7 +226,6 @@ def freeze_static_shape(src_path: Path, dst_path: Path, static_shape: List[int])
         d.ClearField("dim_param")
         d.dim_value = int(val)
 
-    # Clear stale value_info / output dynamic shapes so shape inference recomputes them cleanly
     while len(model.graph.value_info) > 0:
         model.graph.value_info.pop()
     for out in model.graph.output:
@@ -192,7 +233,6 @@ def freeze_static_shape(src_path: Path, dst_path: Path, static_shape: List[int])
             if d.HasField("dim_param"):
                 d.ClearField("dim_param")
 
-    # Run onnxsim to fold shape ops & propagate static shapes across the entire graph
     try:
         import onnxsim
 
@@ -210,6 +250,7 @@ def freeze_static_shape(src_path: Path, dst_path: Path, static_shape: List[int])
         print(f"  [onnxsim] Warning ({e}), falling back to onnx.shape_inference")
         model = onnx.shape_inference.infer_shapes(model)
 
+    model = topo_sort_graph(model)
     onnx.save(model, str(dst_path))
     return input_name, static_shape
 
@@ -265,7 +306,7 @@ def verify_quantized(
     }
 
 
-def process_model(key: str, precision: str, work_dir: Path, out_dir: Path, calib_root: Path, num_samples: int) -> None:
+def process_model(key: str, precision: str, work_dir: Path, out_dir: Path, calib_root: Path, num_samples: int) -> dict:
     spec = MODELS[key]
     print(f"\n==================== {key} ({precision.upper()}) ====================")
 
@@ -283,7 +324,11 @@ def process_model(key: str, precision: str, work_dir: Path, out_dir: Path, calib
     print(f"[2/5] Static frozen: input='{input_name}' shape={static_shape}")
 
     preproc_path = work_dir / f"{key}_preproc.onnx"
-    quant_pre_process(str(static_path), str(preproc_path), skip_symbolic_shape=False)
+    try:
+        quant_pre_process(str(static_path), str(preproc_path), skip_symbolic_shape=False)
+    except Exception as e:
+        print(f"  [quant_pre_process] Symbolic shape failed ({e}), retrying with skip_symbolic_shape=True")
+        quant_pre_process(str(static_path), str(preproc_path), skip_symbolic_shape=True)
 
     qnn_preproc_path = work_dir / f"{key}_qnn_preproc.onnx"
     model_changed = qnn_preprocess_model(str(preproc_path), str(qnn_preproc_path))
@@ -324,6 +369,7 @@ def process_model(key: str, precision: str, work_dir: Path, out_dir: Path, calib
     print(f"[5/5] Verification: {stats}")
     if stats["has_dynamic_input"] or stats["has_nan_or_inf"]:
         raise RuntimeError(f"Verification failed for {key}: {stats}")
+    return stats
 
 
 def main() -> None:
@@ -350,8 +396,25 @@ def main() -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     targets = list(MODELS.keys()) if args.target == "all" else [args.target]
+    succeeded = []
+    failed = []
     for key in targets:
-        process_model(key, args.precision, work_dir, out_dir, calib_root, args.samples)
+        try:
+            stats = process_model(key, args.precision, work_dir, out_dir, calib_root, args.samples)
+            succeeded.append((key, stats))
+        except Exception as e:
+            print(f"[ERROR] {key} failed: {e}")
+            traceback.print_exc()
+            failed.append((key, str(e)))
+
+    print("\n==================== SUMMARY ====================")
+    for key, stats in succeeded:
+        print(f"  OK   {key}: {stats}")
+    for key, err in failed:
+        print(f"  FAIL {key}: {err}")
+
+    if not succeeded:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
