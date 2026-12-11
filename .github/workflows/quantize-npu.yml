@@ -1,0 +1,63 @@
+name: Quantize Models for Snapdragon NPU (QNN HTP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Model yang mau dibongkar & di-quantize khusus NPU"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - detector_yolo26s
+          - ocr_jp_ppocrv6
+          - ocr_en_ppocrv6
+      precision:
+        description: "Presisi QDQ NPU (w8a16 = akurasi tinggi, w8a8 = super cepat)"
+        required: true
+        default: "w8a16"
+        type: choice
+        options:
+          - w8a16
+          - w8a8
+      samples:
+        description: "Jumlah sampel kalibrasi"
+        required: false
+        default: "32"
+        type: string
+
+jobs:
+  quantize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run QNN HTP Quantization Pipeline
+        run: |
+          python scripts/quantize_qnn.py \
+            --target "${{ github.event.inputs.target }}" \
+            --precision "${{ github.event.inputs.precision }}" \
+            --samples "${{ github.event.inputs.samples }}" \
+            --out-dir output
+
+      - name: List output models
+        run: ls -lh output/
+
+      - name: Upload NPU QDQ Models
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-qdq-${{ github.event.inputs.target }}-${{ github.event.inputs.precision }}
+          path: output/*.onnx
+          retention-days: 30
