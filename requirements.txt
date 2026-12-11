@@ -4,3 +4,4 @@ onnxsim>=0.4.36
 numpy>=1.26.0
 pillow>=10.0.0
 huggingface_hub>=0.24.0
+sympy>=1.12
