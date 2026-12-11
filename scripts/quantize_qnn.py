@@ -331,7 +331,14 @@ def process_model(key: str, precision: str, work_dir: Path, out_dir: Path, calib
         quant_pre_process(str(static_path), str(preproc_path), skip_symbolic_shape=True)
 
     qnn_preproc_path = work_dir / f"{key}_qnn_preproc.onnx"
-    model_changed = qnn_preprocess_model(str(preproc_path), str(qnn_preproc_path))
+    _m_clean = onnx.load(str(preproc_path))
+    del _m_clean.metadata_props[:]
+    onnx.save(_m_clean, str(preproc_path))
+    try:
+        model_changed = qnn_preprocess_model(str(preproc_path), str(qnn_preproc_path))
+    except TypeError as e:
+        print(f"  [qnn_preprocess_model] ORT metadata bug ({e}), using preproc_path directly")
+        model_changed = False
     model_to_quantize = qnn_preproc_path if model_changed else preproc_path
     print(f"[3/5] QNN HTP preprocess: changed={model_changed} -> {model_to_quantize.name}")
 
